@@ -31,6 +31,7 @@ from snowflake.snowpark._internal.data_source.utils import (
     track_data_source_statement_params,
 )
 from snowflake.snowpark._internal.open_telemetry import open_telemetry_context_manager
+from snowflake.snowpark._internal.spark_xml import plan_xml_write
 from snowflake.snowpark._internal.telemetry import (
     add_api_call,
     dfw_collect_api_telemetry,
@@ -43,6 +44,7 @@ from snowflake.snowpark._internal.utils import (
     is_cloud_path,
     normalize_remote_file_or_dir,
     parse_table_name,
+    private_preview,
     publicapi,
     str_to_enum,
     validate_object_name,
@@ -730,14 +732,11 @@ class DataFrameWriter:
             self._dataframe, statement_params or self._dataframe._statement_params
         )
         if _emit_ast and self._ast is not None:
-            # Add an Bind node that applies Write<Caller>() to the input, followed by its Eval.
-            stmt = self._dataframe._session._ast_batch.bind()
-            expr = with_src_position(getattr(stmt.expr, "write_" + caller))
-            expr.writer.CopyFrom(self._ast)
-
-            fill_write_file(
-                expr,
+            kwargs = self._emit_copy_into_location_ast(
+                caller,
                 location,
+                file_format_name=file_format_name,
+                file_format_type=file_format_type,
                 partition_by=partition_by,
                 format_type_options=format_type_options,
                 header=header,
@@ -749,21 +748,6 @@ class DataFrameWriter:
                 encryption=encryption,
                 **copy_options,
             )
-
-            if caller == "copy_into_location":
-                if file_format_name is not None:
-                    expr.file_format_name.value = file_format_name
-
-                if file_format_type is not None:
-                    expr.file_format_type.value = file_format_type
-
-            self._dataframe._session._ast_batch.eval(stmt)
-
-            # Flush the AST and encode it as part of the query.
-            (
-                _,
-                kwargs[DATAFRAME_AST_PARAMETER],
-            ) = self._dataframe._session._ast_batch.flush(stmt)
 
         stage_location = (
             normalize_remote_file_or_dir(location)
@@ -819,13 +803,137 @@ class DataFrameWriter:
             **kwargs,
         )
 
+    def _emit_copy_into_location_ast(
+        self,
+        caller: str,
+        location: str,
+        *,
+        file_format_name: Optional[str],
+        file_format_type: Optional[str],
+        statement_params: Optional[Dict[str, str]],
+        writer_format: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Adds the AST of a write to a location, and returns the query arguments that carry it."""
+        # Add an Bind node that applies Write<Caller>() to the input, followed by its Eval.
+        stmt = self._dataframe._session._ast_batch.bind()
+        expr = with_src_position(getattr(stmt.expr, "write_" + caller))
+        expr.writer.CopyFrom(self._ast)
+        if writer_format is not None:
+            expr.writer.dataframe_writer.format.value = writer_format
+
+        fill_write_file(expr, location, statement_params=statement_params, **kwargs)
+
+        if caller == "copy_into_location":
+            if file_format_name is not None:
+                expr.file_format_name.value = file_format_name
+
+            if file_format_type is not None:
+                expr.file_format_type.value = file_format_type
+
+        self._dataframe._session._ast_batch.eval(stmt)
+
+        # Flush the AST and encode it as part of the query.
+        _, ast = self._dataframe._session._ast_batch.flush(stmt)
+        return {DATAFRAME_AST_PARAMETER: ast}
+
+    def _write_xml(
+        self,
+        location: str,
+        *,
+        partition_by: Optional[ColumnOrSqlExpr],
+        format_type_options: Optional[Dict[str, str]],
+        header: bool,
+        statement_params: Optional[Dict[str, str]],
+        block: bool,
+        validation_mode: Optional[str],
+        storage_integration: Optional[str],
+        credentials: Optional[dict],
+        encryption: Optional[dict],
+        _emit_ast: bool,
+        **copy_options: Any,
+    ) -> Union[List[Row], AsyncJob]:
+        """Writes XML files with the Spark XML writer: a COPY INTO <location> that carries the
+        Spark schema, options and save mode in ``SPARK_WRITE_OPTIONS``."""
+        if isinstance(self._dataframe._session._conn, MockServerConnection):
+            self._dataframe._session._conn.log_not_supported_error(
+                external_feature_name="Write XML",
+                internal_feature_name="DataFrameWriter._write_xml",
+                raise_error=NotImplementedError,
+            )
+        unsupported = {
+            "partition_by": (
+                partition_by if partition_by is not None else self._partition_by
+            ),
+            "header": header,
+            "validation_mode": validation_mode,
+            "storage_integration": storage_integration,
+            "credentials": credentials,
+            "encryption": encryption,
+        }
+        for name, value in unsupported.items():
+            if value is not None and value is not False:
+                raise ValueError(f"'{name}' is not supported when writing XML.")
+
+        options = dict(self._cur_options)
+        for key, value in (format_type_options or {}).items():
+            options[get_aliased_option_name(key, WRITER_OPTIONS_ALIAS_MAP)] = value
+        options.update({key.upper(): value for key, value in copy_options.items()})
+        write = plan_xml_write(
+            self._dataframe._session,
+            self._dataframe.schema,
+            location,
+            options,
+            self._save_mode,
+        )
+
+        statement_params = track_data_source_statement_params(
+            self._dataframe, statement_params or self._dataframe._statement_params
+        )
+        kwargs = {}
+        if _emit_ast and self._ast is not None:
+            # As format("xml").save(location): there is no write_xml AST node.
+            kwargs = self._emit_copy_into_location_ast(
+                "save",
+                location,
+                file_format_name=None,
+                file_format_type=None,
+                writer_format="xml",
+                partition_by=partition_by,
+                format_type_options=format_type_options,
+                header=header,
+                statement_params=statement_params,
+                block=block,
+                validation_mode=validation_mode,
+                storage_integration=storage_integration,
+                credentials=credentials,
+                encryption=encryption,
+                **copy_options,
+            )
+        df = self._dataframe._with_plan(
+            CopyIntoLocationNode(
+                self._dataframe._plan,
+                normalize_remote_file_or_dir(write.location),
+                file_format_type="XML",
+                # The COPY takes no other option: a HEADER clause is emitted unless None.
+                header=None,
+                copy_options={"SPARK_WRITE_OPTIONS": write.spark_write_options},
+            )
+        )
+        add_api_call(df, "DataFrameWriter.xml")
+        return df._internal_collect_with_tag(
+            statement_params=statement_params,
+            block=block,
+            **kwargs,
+        )
+
     @property
     def _format(self) -> str:
         return self.__format
 
     @_format.setter
     def _format(self, value: str) -> None:
-        allowed_formats = ["csv", "json", "parquet"]
+        allowed_formats = ["csv", "json", "parquet", "xml"]
         canon_file_format_name = value.strip().lower()
         if canon_file_format_name not in allowed_formats:
             raise ValueError(
@@ -837,11 +945,12 @@ class DataFrameWriter:
     @publicapi
     def format(
         self,
-        file_format_name: Literal["csv", "json", "parquet"],
+        file_format_name: Literal["csv", "json", "parquet", "xml"],
         _emit_ast: bool = True,
     ) -> "DataFrameWriter":
-        """Specifies the file format type to use for unloading data from the table. Allowed values are "csv", "json", and "parquet".
+        """Specifies the file format type to use for unloading data from the table. Allowed values are "csv", "json", "parquet" and "xml".
         The file format name can be case insensitive and will be used when calling :meth:`save`.
+        See :meth:`xml` for how XML files are written.
         """
         self._format = file_format_name
         if _emit_ast and self._ast is not None:
@@ -898,6 +1007,22 @@ class DataFrameWriter:
         if self._format is None:
             raise ValueError(
                 "File format type is not specified. Call `format` before calling `save`."
+            )
+
+        if self._format == "xml":
+            return self._write_xml(
+                location,
+                partition_by=partition_by,
+                format_type_options=format_type_options,
+                header=header,
+                statement_params=statement_params,
+                block=block,
+                validation_mode=validation_mode,
+                storage_integration=storage_integration,
+                credentials=credentials,
+                encryption=encryption,
+                _emit_ast=_emit_ast,
+                **copy_options,
             )
 
         return self._internal_copy_into_location(
@@ -1104,6 +1229,75 @@ class DataFrameWriter:
             storage_integration=storage_integration,
             credentials=credentials,
             encryption=encryption,
+            _emit_ast=_emit_ast,
+            **copy_options,
+        )
+
+    @private_preview(version="1.61.0")
+    @publicapi
+    def xml(
+        self,
+        location: str,
+        *,
+        format_type_options: Optional[Dict[str, str]] = None,
+        statement_params: Optional[Dict[str, str]] = None,
+        block: bool = True,
+        _emit_ast: bool = True,
+        **copy_options: Optional[str],
+    ) -> Union[List[Row], AsyncJob]:
+        """Writes the DataFrame as XML files in a stage directory, with Spark's XML data source
+        (`spark-xml <https://github.com/databricks/spark-xml>`_), run by Snowflake. This needs the
+        Spark XML writer to be enabled for your account. ``format("xml").save(location)`` is the
+        same.
+
+        As in Spark, ``location`` is a directory, where the writer adds files named
+        ``part-<n>-<id>.xml``. The save mode set with :meth:`mode` decides what happens when the
+        directory already has files: ``"errorifexists"`` (the default) fails, ``"overwrite"``
+        replaces them, ``"append"`` adds to them and ``"ignore"`` writes nothing.
+        ``overwrite=True`` is the same as ``mode("overwrite")``.
+
+        Each row is written as an element named by the ``rowTag`` option (``ROW`` by default),
+        inside a root element named by ``rootTag`` (``ROWS`` by default), with a child element per
+        column, named after the column. Columns whose names start with ``attributePrefix`` (``_``
+        by default) are written as attributes instead, and the column named ``valueTag``
+        (``_VALUE`` by default) as the text of the element. The other options are spark-xml's
+        ``declaration``, ``arrayElementName``, ``nullValue``, ``dateFormat``,
+        ``timestampFormat``, ``timezone`` and ``compression``, and ``maxRecordsPerFile`` limits
+        the number of rows in a file.
+
+        Nested values need structured types, such as ``OBJECT(name VARCHAR)`` or
+        ``ARRAY(NUMBER)``. Semi-structured (``VARIANT``, ``OBJECT`` and ``ARRAY``), ``BINARY`` and
+        ``TIMESTAMP_NTZ`` columns cannot be written: cast them first.
+
+        Args:
+            location: The destination stage directory.
+            format_type_options: Write options, as set by :meth:`option`.
+            statement_params: Dictionary of statement level parameters to be set while executing this action.
+            copy_options: ``overwrite=True`` replaces the files in ``location``.
+            block: A bool value indicating whether this function will wait until the result is available.
+                When it is ``False``, this function executes the underlying queries of the dataframe
+                asynchronously and returns an :class:`AsyncJob`.
+
+        Returns:
+            A list of :class:`Row` objects containing unloading results.
+
+        Example::
+
+            >>> df = session.create_dataframe([["bk101", "XML Developer's Guide"]], schema=["_id", "title"])  # doctest: +SKIP
+            >>> df.write.mode("overwrite").option("rowTag", "book").option("rootTag", "catalog").xml("@mystage/books")  # doctest: +SKIP
+            [Row(rows_unloaded=1, input_bytes=..., output_bytes=...)]
+        """
+        return self._write_xml(
+            location,
+            partition_by=None,
+            format_type_options=format_type_options,
+            header=False,
+            statement_params=statement_params,
+            block=block,
+            validation_mode=None,
+            storage_integration=None,
+            credentials=None,
+            encryption=None,
             _emit_ast=_emit_ast,
             **copy_options,
         )

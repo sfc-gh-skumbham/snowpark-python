@@ -15,6 +15,7 @@
   - `strtok_split_to_table`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
+- Added reading and writing XML with Spark's XML data source (private preview). Read with `session.read.option("engine", "spark").option("rowTag", ...).xml(path)` to have Snowflake infer the schema and parse the files as Spark does, with nested elements read into structured `OBJECT` and `ARRAY` columns. Write with `DataFrameWriter.xml()` or `DataFrameWriter.format("xml").save()`. Both need the feature to be enabled for your account, and neither is supported in local testing.
 
 #### Improvements
 

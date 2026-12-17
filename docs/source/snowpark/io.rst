@@ -52,6 +52,7 @@ Input/Output
     DataFrameWriter.save_as_table
     DataFrameWriter.insertInto
     DataFrameWriter.insert_into
+    DataFrameWriter.xml
     FileOperation.copy_files
     FileOperation.get
     FileOperation.get_stream

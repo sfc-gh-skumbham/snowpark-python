@@ -59,6 +59,7 @@ from snowflake.snowpark._internal.data_source.utils import (
     get_jdbc_dbms,
 )
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
+from snowflake.snowpark._internal.spark_xml import is_spark_engine, read_xml
 from snowflake.snowpark._internal.telemetry import TelemetryField, set_api_call_source
 from snowflake.snowpark._internal.type_utils import (
     ColumnOrName,
@@ -1501,8 +1502,34 @@ class DataFrameReader:
                 When set to ``True`` (default), the result is cached and all subsequent operations on the DataFrame are performed on the cached data.
                 This means the actual computation occurs before :meth:`DataFrame.collect` is called.
                 When set to ``False``, the DataFrame is computed lazily and the actual computation occurs when :meth:`DataFrame.collect` is called.
+
+        Notes about reading XML with Spark's XML data source (private preview):
+
+            - Set the ``engine`` option to ``"spark"`` to parse the files with
+              `spark-xml <https://github.com/databricks/spark-xml>`_, run by Snowflake, instead of
+              with a Python UDTF. The ``rowTag`` option is required, and ``path`` can be a file or a
+              directory. This needs the Spark XML reader to be enabled for your account.
+
+            - The schema is inferred as Spark infers it, unless you set one with :meth:`schema`.
+              Nested elements are read as structured ``OBJECT`` and ``ARRAY`` columns, and column
+              names keep the case of the XML names.
+
+            - The options and their defaults are those of spark-xml. For example,
+              ``ignoreNamespace`` is ``False`` unless set. ``samplingRatio`` and ``inferSchema``
+              apply to schema inference, ``rowValidationXSDPath`` is a stage path, and
+              ``compression`` is the compression of the files (``AUTO`` by default).
+
+            - As in spark-xml, timestamps without an offset are read as UTC unless both
+              ``timestampFormat`` and ``timezone`` are set.
+
+            - ``cacheResult`` is ``False`` unless set: the files are read each time the DataFrame
+              is evaluated.
         """
-        df = self._read_semi_structured_file(path, "XML")
+        use_spark = is_spark_engine(self._cur_options)
+        if use_spark:
+            df = self._read_xml_with_spark(path)
+        else:
+            df = self._read_semi_structured_file(path, "XML")
         # AST.
         if _emit_ast and self._ast is not None:
             stmt = self._session._ast_batch.bind()
@@ -1511,12 +1538,41 @@ class DataFrameReader:
             ast.reader.CopyFrom(self._ast)
             df._ast_id = stmt.uid
 
+        if use_spark:
+            return df
         # xml_reader returns VARIANT DataFrame, cast to custom or inferred schema type
         effective_schema = self._user_schema or self._xml_inferred_schema
         if effective_schema is not None:
             return self._apply_xml_schema(df, effective_schema)
         else:
             return df
+
+    def _read_xml_with_spark(self, path: str) -> DataFrame:
+        if isinstance(self._session._conn, MockServerConnection):
+            self._session._conn.log_not_supported_error(
+                external_feature_name="Read XML with engine='spark'",
+                internal_feature_name="DataFrameReader._read_xml_with_spark",
+                raise_error=NotImplementedError,
+            )
+        warning(
+            "DataFrameReader.xml.engine",
+            "Reading XML with engine='spark' is in private preview since 1.61.0. "
+            "Do not use it in production.",
+        )
+        if self._metadata_cols:
+            raise ValueError(
+                "Metadata columns are not supported when reading XML with engine='spark'."
+            )
+        df = read_xml(
+            self._session,
+            _validate_stage_path(path).strip(),
+            self._raw_options,
+            self._user_schema,
+        )
+        set_api_call_source(df, "DataFrameReader.xml[spark]")
+        if self._cur_options.get("CACHERESULT", False):
+            df = df.cache_result(_emit_ast=False)
+        return df
 
     def _apply_xml_schema(self, df: DataFrame, schema: StructType) -> DataFrame:
         """Apply an XML schema to a VARIANT DataFrame"""
